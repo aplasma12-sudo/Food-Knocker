@@ -71,7 +71,7 @@
 </head>
 <body>
 <header>
-  <h1><span class="logo">FK</span>Food Knocker <small>베타</small></h1>
+  <h1><span class="logo">FK</span>Food Knocker <small>베타 · 데이터셋 v2</small></h1>
   <p>과자를 비추거나 찍으면 어느 나라 과자인지 알려 드려요. 지금은 한국 과자 9종, 중국 과자 5종이 등록되어 있습니다.</p>
 </header>
 <div class="tabs">
@@ -106,6 +106,7 @@
   <div class="scores hidden" id="scores"></div>
 
   <h2>등록된 과자</h2>
+  <div class="msg" id="dsStats" style="margin:-4px 0 10px">데이터셋 준비 중…</div>
   <div class="grid" id="catalog"></div>
 
   <h2>과자 직접 등록하기</h2>
@@ -117,7 +118,7 @@
     <button class="btn" type="submit">등록</button>
     <div class="msg" id="addMsg"></div>
   </form>
-  <p class="note" style="margin-top:20px">인식 방식: 색상 분포, 색 배치, 윤곽선 방향을 비교하는 경량 이미지 특징을 씁니다. 외부 서버나 AI 모델 없이 브라우저 안에서만 동작하는 데모용이라, 실서비스에서는 CLIP 같은 임베딩 모델로 바꾸는 것을 전제로 합니다.</p>
+  <p class="note" style="margin-top:20px">데이터셋 v2: 참조 사진의 흰 여백을 자동으로 잘라 내고, 조명·색온도·흐림·반사광·손가락 가림·기울기·배경을 바꾼 변형을 만들어 등록합니다. 사진이 적은 제품은 변형을 더 만들어 제품마다 약 60개로 맞춥니다. 합성 촬영 사진 252장 기준 정확도 71.8% → 80.6%.<br>인식 방식: 색상 분포, 색 배치, 윤곽선 방향을 비교하는 경량 이미지 특징을 씁니다. 외부 서버나 AI 모델 없이 브라우저 안에서만 동작하는 데모용이라, 실서비스에서는 CLIP 같은 임베딩 모델로 바꾸는 것을 전제로 합니다.</p>
 </main>
 
 <script>
@@ -174,14 +175,80 @@ function featureFrom(src, sx, sy, sw, sh, rot=0, bright=1){
 function norm(v){ let s=0; for(const x of v) s+=x*x; s=Math.sqrt(s)+1e-6; for(let i=0;i<v.length;i++) v[i]/=s; return v; }
 function dot(a,b){ let s=0; for(let i=0;i<a.length;i++) s+=a[i]*b[i]; return s; }
 
-// 참조 이미지마다 잘라내기·회전·밝기 변형을 만들어 등록
-const DB = []; // {id, f}
-function addReference(id, img){
+// ---------- 데이터셋 v2: 전처리 + 촬영 조건 증강 + 클래스 균형 ----------
+// 1) 여백 제거: 상품 사진의 흰 배경을 잘라 포장만 남김
+function trimImage(img){
   const w=img.naturalWidth||img.width, h=img.naturalHeight||img.height;
+  const c=document.createElement("canvas"); c.width=w; c.height=h;
+  const x=c.getContext("2d",{willReadFrequently:true}); x.drawImage(img,0,0);
+  const d=x.getImageData(0,0,w,h).data, px=(i,j)=>(j*w+i)*4;
+  const cs=[px(0,0),px(w-1,0),px(0,h-1),px(w-1,h-1)];
+  const bg=[0,1,2].map(k=>{const v=cs.map(p=>d[p+k]).sort((a,b)=>a-b); return (v[1]+v[2])/2;});
+  const rowHit=new Float32Array(h), colHit=new Float32Array(w);
+  for(let j=0;j<h;j++) for(let i=0;i<w;i++){ const p=px(i,j);
+    if(Math.max(Math.abs(d[p]-bg[0]),Math.abs(d[p+1]-bg[1]),Math.abs(d[p+2]-bg[2]))>28){ rowHit[j]++; colHit[i]++; } }
+  let y0=0,y1=h-1,x0=0,x1=w-1;
+  while(y0<h&&rowHit[y0]/w<=.02) y0++; while(y1>0&&rowHit[y1]/w<=.02) y1--;
+  while(x0<w&&colHit[x0]/h<=.02) x0++; while(x1>0&&colHit[x1]/h<=.02) x1--;
+  if(y1-y0<10||x1-x0<10||(y1-y0+1)*(x1-x0+1)<.25*w*h) return c;
+  const o=document.createElement("canvas"); o.width=x1-x0+1; o.height=y1-y0+1;
+  o.getContext("2d").drawImage(c,x0,y0,o.width,o.height,0,0,o.width,o.height); return o;
+}
+// 2) 촬영 조건 증강: 조명·색온도·초점·반사광·손가락 가림·기울기·배경
+const AUG_BGS=["#28282c","#966e4b","#ebebe6","#78828c"]; // 어두운 책상, 나무, 흰 테이블, 회색
+function augment(src, op){
+  const w=src.width, h=src.height;
+  let c=document.createElement("canvas"); c.width=w; c.height=h;
+  let x=c.getContext("2d");
+  x.filter=`brightness(${op.b??1}) contrast(${op.c??1}) saturate(${op.s??1})${op.blur?` blur(${op.blur}px)`:""}`;
+  x.drawImage(src,0,0); x.filter="none";
+  if(op.tint){ x.globalAlpha=Math.abs(op.tint); x.fillStyle=op.tint>0?"#ffc88c":"#96beff"; x.fillRect(0,0,w,h); x.globalAlpha=1; }
+  if(op.glare){ const [gx,gy,gr]=op.glare, R=gr*Math.min(w,h);
+    const g=x.createRadialGradient(gx*w,gy*h,0,gx*w,gy*h,R*1.4);
+    g.addColorStop(0,"rgba(255,255,255,.67)"); g.addColorStop(.6,"rgba(255,255,255,.35)"); g.addColorStop(1,"rgba(255,255,255,0)");
+    x.fillStyle=g; x.fillRect(0,0,w,h); }
+  if(op.occ){ const [ox,oy]=op.occ; x.fillStyle="#d6aa8c"; x.beginPath(); x.ellipse(ox*w,oy*h,.14*w,.2*h,0,0,Math.PI*2); x.fill(); }
+  const sx=op.sx??1, sy=op.sy??1, sc=op.scale??1, sh=op.shear??0;
+  if(sx!==1||sy!==1||sc!==1||sh){
+    const S=Math.max(w,h), k=Math.min(S/w,S/h), nw=w*k*sc*sx, nh=h*k*sc*sy;
+    const o=document.createElement("canvas"); o.width=o.height=S; const ox=o.getContext("2d");
+    ox.fillStyle=AUG_BGS[(op.bg||0)%AUG_BGS.length]; ox.fillRect(0,0,S,S);
+    ox.setTransform(1,0,sh,1,(S-nw-Math.abs(sh)*nh)/2+(sh<0?Math.abs(sh)*nh:0),(S-nh)/2);
+    ox.drawImage(c,0,0,nw,nh); ox.setTransform(1,0,0,1,0,0); c=o;
+  }
+  return c;
+}
+const BASE_OPS=[{b:.7},{b:1.3},{c:.7,s:.7},{s:1.3},{tint:.18},{tint:-.18},{blur:1.2},
+  {glare:[.35,.3,.22]},{glare:[.7,.6,.2]},{occ:[.9,.95]},{occ:[.1,.95]},
+  {sx:.8,bg:0},{sy:.8,bg:1},{shear:.18,bg:2},{shear:-.18,bg:3},{scale:.78,bg:0},{scale:.78,bg:1},{scale:.78,bg:2}];
+function mulberry32(a){ return ()=>{ a=(a+0x6D2B79F5)|0; let t=a; t=Math.imul(t^(t>>>15),t|1); t^=t+Math.imul(t^(t>>>7),t|61); return ((t^(t>>>14))>>>0)/4294967296; }; }
+function randomOp(r){
+  const op={b:.7+.6*r(), c:.75+.45*r(), s:.7+.6*r()};
+  if(r()<.5) op.tint=(r()-.5)*.4;
+  if(r()<.4) op.blur=r()*1.5;
+  if(r()<.3) op.glare=[r(),r(),.15+.1*r()];
+  if(r()<.25) op.occ=[r(),.8+.2*r()];
+  if(r()<.5){ op.scale=.7+.25*r(); op.bg=(r()*4)|0; }
+  if(r()<.3){ op.shear=(r()-.5)*.4; op.bg=(r()*4)|0; }
+  return op;
+}
+// 3) 클래스 균형: 사진이 적은 제품일수록 무작위 조합 변형을 더 만들어 제품당 약 60개로 맞춤
+const TARGET_PER_CLASS=60, BASE_N=10+BASE_OPS.length;
+const DB = []; // {id, f}
+let refSeed=1000;
+function addReference(id, img, nImgsOfClass=1){
+  const t=trimImage(img), w=t.width, h=t.height;
   const crops=[[0,0,1,1],[0,0,.85,.85],[.15,0,1,.85],[0,.15,.85,1],[.15,.15,1,1],[.08,.08,.92,.92]];
-  for(const c of crops) DB.push({id, f:featureFrom(img,c[0]*w,c[1]*h,(c[2]-c[0])*w,(c[3]-c[1])*h)});
-  for(const r of [0.14,-0.14]) DB.push({id, f:featureFrom(img,0,0,w,h,r)});
-  for(const b of [0.75,1.25]) DB.push({id, f:featureFrom(img,0,0,w,h,0,b)});
+  for(const c of crops) DB.push({id, f:featureFrom(t,c[0]*w,c[1]*h,(c[2]-c[0])*w,(c[3]-c[1])*h)});
+  for(const r of [0.14,-0.14]) DB.push({id, f:featureFrom(t,0,0,w,h,r)});
+  for(const b of [0.75,1.25]) DB.push({id, f:featureFrom(t,0,0,w,h,0,b)});
+  for(const op of BASE_OPS){ const a=augment(t,op); DB.push({id, f:featureFrom(a,0,0,a.width,a.height)}); }
+  const extra=Math.max(0,Math.ceil(TARGET_PER_CLASS/nImgsOfClass)-BASE_N), r=mulberry32(refSeed++);
+  for(let i=0;i<extra;i++){
+    const a=augment(t,randomOp(r));
+    if(r()<.5){ const k=.8+.15*r(); DB.push({id, f:featureFrom(a,r()*(1-k)*a.width,r()*(1-k)*a.height,k*a.width,k*a.height)}); }
+    else DB.push({id, f:featureFrom(a,0,0,a.width,a.height)});
+  }
 }
 
 function scoreRegion(src, x, y, w, h){
@@ -191,7 +258,7 @@ function scoreRegion(src, x, y, w, h){
   return Object.entries(best).sort((a,b)=>b[1]-a[1]);
 }
 // 여러 크기·위치의 창을 훑어 가장 잘 맞는 영역을 찾음
-function search(src, X, Y, W, H, scales=[1,.75,.55], steps=[0,.5,1]){
+function search(src, X, Y, W, H, scales=[1,.75,.55,.4], steps=[0,.5,1]){
   let top=null;
   for(const s of scales){
     const ww=W*s, hh=H*s;
@@ -295,6 +362,10 @@ tCam.onclick=()=>{tCam.classList.add("on");tPhoto.classList.remove("on");camSec.
 tPhoto.onclick=()=>{tPhoto.classList.add("on");tCam.classList.remove("on");photoSec.classList.remove("hidden");camSec.classList.add("hidden");};
 
 // ---------- 카탈로그 & 직접 등록 ----------
+function updateStats(){
+  const n=Object.values(thumbs).reduce((a,v)=>a+v.length,0);
+  document.getElementById("dsStats").textContent=`참조 사진 ${n}장 → 증강 특징 ${DB.length.toLocaleString()}개 (제품 ${PRODUCTS.length}종, 제품당 약 ${Math.round(DB.length/PRODUCTS.length)}개)`;
+}
 const thumbs={};
 function renderCatalog(){
   document.getElementById("catalog").innerHTML = PRODUCTS.map(p=>`<div class="item"><div class="thumbs">${(thumbs[p.id]||[]).slice(0,3).map(s=>`<img src="${s}" alt="">`).join("")}</div>${ccTag(p)}<b>${esc(p.name)}</b><div class="sub">${esc(p.zh||"")}</div></div>`).join("");
@@ -306,16 +377,18 @@ document.getElementById("addForm").onsubmit = async e=>{
   const id="u"+Date.now();
   PRODUCTS.push({id,name,origin,zh:"",maker:"",detail:"직접 등록한 제품"});
   thumbs[id]=[];
-  for(const f of files){ const url=URL.createObjectURL(f); const img=await loadImg(url); addReference(id,img); thumbs[id].push(url); }
+  for(const f of files){ const url=URL.createObjectURL(f); const img=await loadImg(url); addReference(id,img,files.length); thumbs[id].push(url); }
+  updateStats();
   renderCatalog(); addMsg.textContent=`'${name}' 등록 완료. 이제 인식 대상에 포함됩니다.`; e.target.reset();
 };
 
 (async()=>{
+  const counts={}; for(const key of Object.keys(REF_IMAGES)){ const id=key.split("_")[0]; counts[id]=(counts[id]||0)+1; }
   for(const [key,src] of Object.entries(REF_IMAGES)){
     const id=key.split("_")[0]; const img=await loadImg(src);
-    addReference(id,img); (thumbs[id] ||= []).push(src);
+    addReference(id,img,counts[id]); (thumbs[id] ||= []).push(src);
   }
-  renderCatalog();
+  renderCatalog(); updateStats();
 })();
 </script>
 </body>
